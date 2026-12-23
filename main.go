@@ -381,12 +381,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	var geno_data = os.Args[1]
-	var coef_data = os.Args[2]
-	var pheno_name = os.Args[3]
-	var niter = os.Args[4]
-	var param_num = os.Args[5]
-	var num_sample = os.Args[6]
+	var geno_data = parsedArgs[0]
+	var coef_data = parsedArgs[1]
+	var pheno_name = parsedArgs[2]
+	var niter = parsedArgs[3]
+	var param_num = parsedArgs[4]
+	var num_sample = parsedArgs[5]
 
 	// Parse integer inputs and handle errors
 	i_param, err := strconv.ParseInt(param_num, 10, 64)
