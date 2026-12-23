@@ -32,17 +32,34 @@ func readCsvFile(filePath string) [][]float64 {
 
 	coefs := make([][]float64, len(records))
 	for i, a := range records {
-		temp := make([]float64, len(a))
-		for j, b := range a {
-			temp[j], err = strconv.ParseFloat(b, 64)
-			if err != nil {
-				panic(err)
-			}
-		}
-		coefs[i] = temp
+		coefs[i] = parse_record(a)
 	}
 
 	return coefs
+}
+
+func parse_record(record []string) []float64 {
+	row := make([]float64, len(record))
+	for j, b := range record {
+		v, err := strconv.ParseFloat(b, 64)
+		if err != nil {
+			panic(err)
+		}
+		row[j] = v
+	}
+	return row
+}
+
+func read_csv_rows(csvReader *csv.Reader, n int) [][]float64 {
+	rows := make([][]float64, n)
+	for i := range rows {
+		record, err := csvReader.Read()
+		if err != nil {
+			log.Fatalf("Unable to read %d more individuals from the genotype file: %v", n-i, err)
+		}
+		rows[i] = parse_record(record)
+	}
+	return rows
 }
 
 func PrintMemUsage() {
@@ -96,6 +113,49 @@ func write_ciphertext(data [][]*ckks.Ciphertext, name string) {
 		panic(err)
 	}
 
+}
+
+func ciphertext_size(f *os.File, count int) int {
+	info, err := f.Stat()
+	if err != nil {
+		panic(err)
+	}
+	return int(info.Size()) / count
+}
+
+func read_ciphertext_range(f *os.File, start int, n int, size int) []*ckks.Ciphertext {
+	ciphertext := make([]*ckks.Ciphertext, n)
+	read := make([]byte, size)
+	for i := range ciphertext {
+		if _, err := f.ReadAt(read, int64(start+i)*int64(size)); err != nil {
+			panic(err)
+		}
+		var cc ckks.Ciphertext
+		if err := cc.UnmarshalBinary(read); err != nil {
+			panic(err)
+		}
+		ciphertext[i] = &cc
+	}
+	return ciphertext
+}
+
+func write_ciphertext_range(f *os.File, start int, data []*ckks.Ciphertext) {
+	for i, x := range data {
+		write, err := x.MarshalBinary()
+		if err != nil {
+			panic(err)
+		}
+		if _, err := f.WriteAt(write, int64(start+i)*int64(len(write))); err != nil {
+			panic(err)
+		}
+	}
+}
+
+func batch_len(start int, total int, batch int) int {
+	if start+batch > total {
+		return total - start
+	}
+	return batch
 }
 
 func he_inner_product(evaluator ckks.Evaluator, pt []*ckks.Ciphertext, ct []*ckks.Ciphertext, slots int) *ckks.Ciphertext {
@@ -232,10 +292,15 @@ func Encrypt_model(pk *rlwe.PublicKey, params ckks.Parameters, filepath string, 
 	write_ciphertext(coef_data_encrypt, "coef_data_encrypt")
 }
 
-func Encrypt_input(filepath string, params ckks.Parameters, dir_name string, n_sample int64) (*rlwe.RelinearizationKey, *rlwe.RotationKeySet, ckks.Parameters, *rlwe.PublicKey, *rlwe.SecretKey, int, int) {
+func Encrypt_input(filepath string, params ckks.Parameters, dir_name string, n_sample int64, batch int) (*rlwe.RelinearizationKey, *rlwe.RotationKeySet, ckks.Parameters, *rlwe.PublicKey, *rlwe.SecretKey, int, int) {
 
-	x_data := readCsvFile(filepath)[:n_sample]
-	N_SAMPLE := len(x_data)
+	x_file, err := os.Open(filepath)
+	if err != nil {
+		log.Fatal("Unable to read input file "+filepath, err)
+	}
+	defer x_file.Close()
+	x_reader := csv.NewReader(x_file)
+	N_SAMPLE := int(n_sample)
 
 	log_slots := params.LogSlots()
 	max_level := 2
@@ -250,11 +315,8 @@ func Encrypt_input(filepath string, params ckks.Parameters, dir_name string, n_s
 	encryptor := ckks.NewEncryptor(params, pk)
 
 	slots := 1 << log_slots
-	x_data_encrypt := encrypt_mat(encoder, encryptor, x_data, log_slots, max_level, scale)
 
-	X_ENCRYPT_SIZE = 1 + ((len(x_data[0]) - 1) / slots)
-
-	err := os.Chdir(dir_name)
+	err = os.Chdir(dir_name)
 	if err != nil {
 		panic(err)
 	}
@@ -266,7 +328,21 @@ func Encrypt_input(filepath string, params ckks.Parameters, dir_name string, n_s
 			fmt.Println(info)
 		}
 	}
-	write_ciphertext(x_data_encrypt, "x_data_encrypt")
+
+	x_out, err := os.Create("x_data_encrypt/data_byte")
+	if err != nil {
+		panic(err)
+	}
+	defer x_out.Close()
+
+	for start := 0; start < N_SAMPLE; start += batch {
+		x_data := read_csv_rows(x_reader, batch_len(start, N_SAMPLE, batch))
+		X_ENCRYPT_SIZE = 1 + ((len(x_data[0]) - 1) / slots)
+		x_data_encrypt := encrypt_mat(encoder, encryptor, x_data, log_slots, max_level, scale)
+		for i := range x_data_encrypt {
+			write_ciphertext_range(x_out, (start+i)*X_ENCRYPT_SIZE, x_data_encrypt[i])
+		}
+	}
 
 	err = os.Chdir("..")
 	if err != nil {
@@ -276,13 +352,11 @@ func Encrypt_input(filepath string, params ckks.Parameters, dir_name string, n_s
 	return rlk, rot_keys, params, pk, sk, max_level, N_SAMPLE
 }
 
-func Run_model_encrypt(N_SAMPLE int, N_PHENO int, params ckks.Parameters, rlk *rlwe.RelinearizationKey, rot_keys *rlwe.RotationKeySet, filepath1 string, filepath2 string, filepath3 string) {
+func Run_model_encrypt(N_SAMPLE int, N_PHENO int, params ckks.Parameters, rlk *rlwe.RelinearizationKey, rot_keys *rlwe.RotationKeySet, filepath1 string, filepath2 string, filepath3 string, batch int) {
 
 	log_slots := params.LogSlots()
 	evaluator := ckks.NewEvaluator(params, rlwe.EvaluationKey{Rlk: rlk, Rtks: rot_keys})
-	x_data_encrypt := read_ciphertext(N_SAMPLE, X_ENCRYPT_SIZE, "x_data_encrypt")
 	coef_data_encrpyt := read_ciphertext(N_PHENO, COEF_ENCRYPT_SIZE, "coef_data_encrypt")
-	model_output := run_model(evaluator, coef_data_encrpyt, x_data_encrypt, log_slots)
 
 	if info, err := os.Stat(filepath3); os.IsNotExist(err) {
 		err = os.Mkdir(filepath3, 0755)
@@ -291,15 +365,53 @@ func Run_model_encrypt(N_SAMPLE int, N_PHENO int, params ckks.Parameters, rlk *r
 			fmt.Println(info)
 		}
 	}
-	write_ciphertext(model_output, filepath3)
+
+	x_file, err := os.Open("x_data_encrypt/data_byte")
+	if err != nil {
+		panic(err)
+	}
+	defer x_file.Close()
+	x_size := ciphertext_size(x_file, N_SAMPLE*X_ENCRYPT_SIZE)
+
+	out, err := os.Create(filepath3 + "/data_byte")
+	if err != nil {
+		panic(err)
+	}
+	defer out.Close()
+
+	for start := 0; start < N_SAMPLE; start += batch {
+		x_data_encrypt := make([][]*ckks.Ciphertext, batch_len(start, N_SAMPLE, batch))
+		for i := range x_data_encrypt {
+			x_data_encrypt[i] = read_ciphertext_range(x_file, (start+i)*X_ENCRYPT_SIZE, X_ENCRYPT_SIZE, x_size)
+		}
+		model_output := run_model(evaluator, coef_data_encrpyt, x_data_encrypt, log_slots)
+		for i := range model_output {
+			write_ciphertext_range(out, i*N_SAMPLE+start, model_output[i])
+		}
+	}
 }
 
-func Decrypt_output(N_SAMPLE int, N_PHENO int, params ckks.Parameters, sk *rlwe.SecretKey, pheno_name string, dir_name string) {
+func Decrypt_output(N_SAMPLE int, N_PHENO int, params ckks.Parameters, sk *rlwe.SecretKey, pheno_name string, dir_name string, batch int) {
 	log_slots := params.LogSlots()
 	encoder := ckks.NewEncoder(params)
 	decryptor := ckks.NewDecryptor(params, sk)
-	model_output := read_ciphertext(N_PHENO, N_SAMPLE, "model_output_encrypt")
-	pheno_data := decrpyt_model_output(encoder, decryptor, model_output, log_slots, N_SAMPLE, N_PHENO)
+
+	out, err := os.Open("model_output_encrypt/data_byte")
+	if err != nil {
+		panic(err)
+	}
+	defer out.Close()
+	out_size := ciphertext_size(out, N_PHENO*N_SAMPLE)
+
+	pheno_data := make([][]float64, 0, N_SAMPLE)
+	for start := 0; start < N_SAMPLE; start += batch {
+		n := batch_len(start, N_SAMPLE, batch)
+		model_output := make([][]*ckks.Ciphertext, N_PHENO)
+		for i := range model_output {
+			model_output[i] = read_ciphertext_range(out, i*N_SAMPLE+start, n, out_size)
+		}
+		pheno_data = append(pheno_data, decrpyt_model_output(encoder, decryptor, model_output, log_slots, n, N_PHENO)...)
+	}
 
 	f, err := os.Create("pheno_data_" + pheno_name + ".csv")
 	if err != nil {
@@ -341,6 +453,7 @@ Options:
   -h, --help                     Show this help message
   -pq                            Use post-quantum parameters
   -print						 Print and save memory and time usage of each step
+  -batch <n>                     Process n individuals at a time to limit memory (default: all at once)
   
  For more information, please visit our github page https://github.com/jiaqi54/HEPRS
  For additional support, please contact elizabeth.knight@yale.edu and jiaqi.li@yale.edu`)
@@ -361,14 +474,26 @@ func main() {
 	// Check if the -pq and -print flag is included
 	pqFlag := false
 	pFlag := false
+	batch := 0
 	parsedArgs := []string{}
 	
-	for _, arg := range os.Args[1:] { // Skip the program name
+	for i := 1; i < len(os.Args); i++ { // Skip the program name
+		arg := os.Args[i]
 		switch arg {
 		case "-pq":
 			pqFlag = true
 		case "-print":
 			pFlag = true
+		case "-batch":
+			i++
+			if i < len(os.Args) {
+				batch, _ = strconv.Atoi(os.Args[i])
+			}
+			if batch < 1 {
+				fmt.Println("Error: -batch needs a positive integer.")
+				printHelp()
+				os.Exit(1)
+			}
 		default:
 			parsedArgs = append(parsedArgs, arg)
 		}
@@ -408,6 +533,10 @@ func main() {
 		fmt.Printf("Error: Invalid format for num_sample (%s). It must be an integer.\n", num_sample)
 		printHelp()
 		os.Exit(1)
+	}
+
+	if batch == 0 || int64(batch) > n_sample {
+		batch = int(n_sample)
 	}
 
 	// Use the appropriate parameter set
@@ -474,7 +603,7 @@ func main() {
 			if pFlag {
 				mems_vec[0] = get_HeapSys()
 			}
-			rlk, rot_keys, params, pk, sk, max_level, N_SAMPLE := Encrypt_input(geno_data, params, dir_name, n_sample)
+			rlk, rot_keys, params, pk, sk, max_level, N_SAMPLE := Encrypt_input(geno_data, params, dir_name, n_sample, batch)
 			fmt.Println("Input Encrypt success")
 			if pFlag {
 				times_vec[0] = time.Since(start_it_time)
@@ -492,7 +621,7 @@ func main() {
 			}
 
 			// Evaluator reads "coef_data_encrpyt" and "x_data_encrypt", and saves the output to "model_output_encrypt"
-			Run_model_encrypt(N_SAMPLE, N_PHENO, params, rlk, rot_keys, "coef_data_encrpyt", "x_data_encrypt", "model_output_encrypt")
+			Run_model_encrypt(N_SAMPLE, N_PHENO, params, rlk, rot_keys, "coef_data_encrpyt", "x_data_encrypt", "model_output_encrypt", batch)
 			fmt.Println("Run model success")
 			if pFlag {
 				times_vec[2] = time.Since(start_it_time) - times_vec[0] - times_vec[1]
@@ -500,7 +629,7 @@ func main() {
 				mems_vec[3] = get_HeapSys()
 			}
 
-			Decrypt_output(N_SAMPLE, N_PHENO, params, sk, pheno_name, dir_name)
+			Decrypt_output(N_SAMPLE, N_PHENO, params, sk, pheno_name, dir_name, batch)
 			fmt.Println("Decrypt success")
 			if pFlag {
 				times_vec[3] = time.Since(start_it_time) - times_vec[0] - times_vec[1] - times_vec[2]
